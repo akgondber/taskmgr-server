@@ -43,8 +43,7 @@ public class TaskController {
         @RequestParam(defaultValue = "ALL") String priority,
         @RequestParam(required = false) Long tagId,
         @PageableDefault(size = 200, sort = "position", direction = Sort.Direction.DESC) Pageable pageable) {
-        return taskService.getTasks(principal.getName(), boardId, search, status, assignment, priority, tagId, pageable)
-                    .map(TaskResponse::from);
+        return taskService.getTasks(principal.getName(), boardId, search, status, assignment, priority, tagId, pageable);
     }
 
     @PostMapping
@@ -58,7 +57,6 @@ public class TaskController {
         @RequestParam Long workspaceId,
         @RequestParam(required = false) Long boardId) {
         return taskService.getActiveTasksPool(principal.getName(), workspaceId, boardId).stream()
-                .map(TaskResponse::from)
                 .toList();
     }
 

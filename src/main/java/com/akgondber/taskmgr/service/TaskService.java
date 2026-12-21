@@ -1,6 +1,6 @@
 package com.akgondber.taskmgr.service;
 
-import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -9,7 +9,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
+import com.akgondber.taskmgr.dto.BoardEvent;
 import com.akgondber.taskmgr.dto.CreateTaskRequest;
+import com.akgondber.taskmgr.dto.TaskResponse;
 import com.akgondber.taskmgr.dto.UpdateTaskRequest;
 import com.akgondber.taskmgr.model.AppUser;
 import com.akgondber.taskmgr.model.Board;
@@ -25,12 +27,16 @@ import com.akgondber.taskmgr.repository.TaskRepository;
 import com.akgondber.taskmgr.repository.TaskSpecifications;
 import com.akgondber.taskmgr.repository.UserRepository;
 
+import lombok.RequiredArgsConstructor;
+
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 @Service
+@RequiredArgsConstructor
+@Transactional(readOnly = true)
 public class TaskService {
     private final TaskRepository taskRepository;
     private final UserRepository userRepository;
@@ -38,55 +44,35 @@ public class TaskService {
     private final SubtaskRepository subtaskRepository;
     private final PermissionsService permissionsService;
     private final TagService tagService;
-
-    @Autowired
-    public TaskService(
-        TaskRepository taskRepository,
-        UserRepository userRepository,
-        BoardRepository boardRepository,
-        SubtaskRepository subtaskRepository,
-        PermissionsService permissionsService,
-        TagService tagService
-    ) {
-        this.taskRepository = taskRepository;
-        this.userRepository = userRepository;
-        this.boardRepository = boardRepository;
-        this.subtaskRepository = subtaskRepository;
-        this.permissionsService = permissionsService;
-        this.tagService = tagService;
-    }
+    private final ApplicationEventPublisher eventPublisher;
 
     private AppUser getUser(String username) {
         return userRepository.findByUsername(username)
             .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED));
     }
 
-    public Page<Task> getTasks(String username, Long boardId, String search, String status, String assignment, String priority, Long tagId, Pageable pageable) {
+    public Page<TaskResponse> getTasks(String username, Long boardId, String search, String status, String assignment, String priority, Long tagId, Pageable pageable) {
         AppUser user = getUser(username);
         var spec = TaskSpecifications.withFilters(user, boardId, search, status, assignment, priority, tagId);
-        return taskRepository.findAll(spec, pageable);
+        return taskRepository.findAll(spec, pageable).map(TaskResponse::from);
     }
 
-    public List<Task> getActiveTasksPool(String username, Long workspaceId, Long boardId) {
+    public List<TaskResponse> getActiveTasksPool(String username, Long workspaceId, Long boardId) {
         AppUser user = getUser(username);
+        List<Task> tasks;
         if (user.getRole() == Role.ADMIN || user.getRole() == Role.MANAGER) {
-            if (boardId != null) {
-                return taskRepository.findTop20ByOrganizationAndBoardWorkspace_IdAndBoardIdAndCompletedFalse(
-                    user.getOrganization(), workspaceId, boardId
-                );
-            }
-            return taskRepository.findTop20ByOrganizationAndBoardWorkspace_IdAndCompletedFalse(user.getOrganization(), workspaceId);
+            tasks = (boardId != null)
+                ? taskRepository.findTop20ByOrganizationAndBoardWorkspace_IdAndBoardIdAndCompletedFalse(user.getOrganization(), workspaceId, boardId)
+                : taskRepository.findTop20ByOrganizationAndBoardWorkspace_IdAndCompletedFalse(user.getOrganization(), workspaceId);
+        } else {
+            tasks = (boardId != null)
+                ? taskRepository.findActivePoolForEmployeeByWorkspaceAndBoard(user.getOrganization(), workspaceId, boardId, user, PageRequest.of(0, 20))
+                : taskRepository.findActivePoolForEmployeeByWorkspace(user.getOrganization(), workspaceId, user, PageRequest.of(0, 20));
         }
-        if (boardId != null) {
-            return taskRepository.findActivePoolForEmployeeByWorkspaceAndBoard(
-                user.getOrganization(), workspaceId, boardId, user, PageRequest.of(0, 20)
-            );
-        }
-        return taskRepository.findActivePoolForEmployeeByWorkspace(
-            user.getOrganization(), workspaceId, user, PageRequest.of(0, 20)
-        );
+        return tasks.stream().map(TaskResponse::from).toList();
     }
 
+    @Transactional
     public Task moveTaskToBoard(Long taskId, Long targetBoardId, String username) {
         AppUser user = getUser(username);
         Task task = taskRepository.findByIdAndOrganization(taskId, user.getOrganization())
@@ -106,9 +92,10 @@ public class TaskService {
             );
         }
         task.setBoard(targetBoard);
-        return taskRepository.save(task);
+        return saveAndPublish(task, "TASK_MOVED", user);
     }
 
+    @Transactional
     public Task createTask(CreateTaskRequest request, String username) {
         AppUser user = getUser(username);
         Board board = boardRepository.findByIdAndWorkspace_Organization(request.boardId(), user.getOrganization())
@@ -128,9 +115,10 @@ public class TaskService {
         }
         task.setPriority(request.priority() != null ? request.priority() : TaskPriority.MEDIUM);
         task.setPosition(0);
-        return taskRepository.save(task);
+        return saveAndPublish(task, "TASK_CREATED", user);
     }
 
+    @Transactional
     public Task updateTask(Long id, UpdateTaskRequest updatedData, String username) {
         AppUser user = getUser(username);
         Task task = taskRepository.findByIdAndOrganization(id, user.getOrganization())
@@ -157,7 +145,7 @@ public class TaskService {
         if (updatedData.priority() != null) {
             task.setPriority(updatedData.priority());
         }
-        return taskRepository.save(task);
+        return saveAndPublish(task, "TASK_UPDATED", user);
     }
 
     @Transactional
@@ -181,8 +169,10 @@ public class TaskService {
         }
 
         taskRepository.saveAll(orgTasks);
+        publishTaskEvent("TASKS_REORDERED", user, targetBoard.getId(), null);
     }
 
+    @Transactional
     public Task assignMe(Long id, String username) {
         AppUser user = getUser(username);
         Task task = taskRepository.findByIdAndOrganization(id, user.getOrganization())
@@ -193,9 +183,10 @@ public class TaskService {
         }
 
         task.setAssignee(user);
-        return taskRepository.save(task);
+        return saveAndPublish(task, "TASK_UPDATED", user);
     }
 
+    @Transactional
     public Task updateVisibility(Long id, List<Long> userIds, String username) {
         AppUser currentUser = getUser(username);
         Task task = taskRepository.findByIdAndOrganization(id, currentUser.getOrganization())
@@ -210,9 +201,10 @@ public class TaskService {
                     .collect(Collectors.toSet());
 
         task.setVisibleToUsers(new HashSet<>(allowedUsers));
-        return taskRepository.save(task);
+        return saveAndPublish(task, "TASK_UPDATED", currentUser);
     }
 
+    @Transactional
     public void deleteTask(Long id, String username) {
         AppUser user = getUser(username);
         Task task = taskRepository.findByIdAndOrganization(id, user.getOrganization())
@@ -221,9 +213,13 @@ public class TaskService {
         if (!permissionsService.canViewTask(user, task)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "You do not have permission to delete this task");
         }
+        Long boardId = task.getBoardId();
+        Long taskid = task.getId();
         taskRepository.delete(task);
+        publishTaskEvent("TASK_DELETED", user, boardId, taskid);
     }
 
+    @Transactional
     public Task unassignTask(Long id, String username) {
         AppUser currentUser = getUser(username);
 
@@ -235,9 +231,10 @@ public class TaskService {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Task not found"));
 
         task.setAssignee(null);
-        return taskRepository.save(task);
+        return saveAndPublish(task, "TASK_UPDATED", currentUser);
     }
 
+    @Transactional
     public Task addSubtask(Long taskId, String title, String username) {
         AppUser user = getUser(username);
         Task task = taskRepository.findByIdAndOrganization(taskId, user.getOrganization())
@@ -249,9 +246,10 @@ public class TaskService {
 
         Subtask subtask = new Subtask(title.trim(), task);
         task.getSubtasks().add(subtask);
-        return taskRepository.save(task);
+        return saveAndPublish(task, "TASK_UPDATED", user);
     }
 
+    @Transactional
     public Task toggleSubtask(Long taskId, Long subtaskId, String username) {
         AppUser user = getUser(username);
         Task task = taskRepository.findByIdAndOrganization(taskId, user.getOrganization())
@@ -261,9 +259,10 @@ public class TaskService {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Subtask not found"));
 
         subtask.setCompleted(!subtask.isCompleted());
-        return taskRepository.save(task);
+        return saveAndPublish(task, "TASK_UPDATED", user);
     }
 
+    @Transactional
     public Task deleteSubtask(Long taskId, Long subtaskId, String username) {
         AppUser user = getUser(username);
         Task task = taskRepository.findByIdAndOrganization(taskId, user.getOrganization())
@@ -273,6 +272,7 @@ public class TaskService {
         return taskRepository.save(task);
     }
 
+    @Transactional
     public Task assignUser(Long taskId, Long targetUserId, String username) {
         AppUser currentUser = getUser(username);
         if (currentUser.getRole() != Role.ADMIN && currentUser.getRole() != Role.MANAGER) {
@@ -292,7 +292,7 @@ public class TaskService {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "User not found in organization"));
 
         task.setAssignee(targetUser);
-        return taskRepository.save(task);
+        return saveAndPublish(task, "TASK_UPDATED", currentUser);
     }
 
     public Task addComment(Long taskId, String text, String username) {
@@ -306,9 +306,10 @@ public class TaskService {
 
         TaskComment comment = new TaskComment(text.trim(), user, task);
         task.getComments().add(comment);
-        return taskRepository.save(task);
+        return saveAndPublish(task, "TASK_UPDATED", user);
     }
 
+    @Transactional
     public Task deleteComment(Long taskId, Long commentId, String username) {
         AppUser user = getUser(username);
         Task task = taskRepository.findByIdAndOrganization(taskId, user.getOrganization())
@@ -324,7 +325,7 @@ public class TaskService {
         }
 
         task.getComments().remove(comment);
-        return taskRepository.save(task);
+        return saveAndPublish(task, "TASK_UPDATED", user);
     }
 
     @Transactional
@@ -344,6 +345,23 @@ public class TaskService {
 
         Set<Tag> resolvedTags = tagService.resolveOrCreateTags(user.getOrganization(), tagNames);
         task.setTags(resolvedTags);
-        return taskRepository.save(task);
+        return saveAndPublish(task, "TASK_UPDATED", user);
+    }
+
+    private void publishTaskEvent(String type, AppUser actor, Long boardId, Long taskId) {
+        if (actor.getOrganization() == null) return;
+        eventPublisher.publishEvent(new BoardEvent(
+            type,
+            actor.getOrganization().getId(),
+            boardId,
+            taskId,
+            actor.getId()
+        ));
+    }
+
+    private Task saveAndPublish(Task task, String eventType, AppUser actor) {
+        Task saved = taskRepository.save(task);
+        publishTaskEvent(eventType, actor, saved.getBoardId(), saved.getId());
+        return saved;
     }
 }
